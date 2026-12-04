@@ -3,13 +3,13 @@ services:
     build: .
     image: artifact-ipv6-rehearsal:local
     ports:
+      # Only the web page is published; each rehearsal round binds its own
+      # ephemeral TLS ports inside the container (shown on the round cards).
       - "127.0.0.1:5000:5000"
     environment:
       REHEARSAL_HOST: "0.0.0.0"
       REHEARSAL_IPV6_HOST: "::"
       REHEARSAL_IPV4_HOST: "0.0.0.0"
-      REHEARSAL_IPV6_PORT: "8443"
-      REHEARSAL_IPV4_PORT: "8444"
       REHEARSAL_BACKUP_DELAY: "0.30"
       REHEARSAL_TOTAL_DEADLINE: "3.0"
     networks:

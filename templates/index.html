@@ -10,8 +10,10 @@
 <header>
   <h1>制品站 IPv6 开通演练</h1>
   <p class="subtitle">
-    两路本地 TLS 端点，实际走双栈拨号：先 IPv6，握手失败立即改拨 IPv4，候补时间到仍无握手则并行拨 IPv4，
-    每轮最多拨一次 IPv4。首个完成 TLS 握手并通过证书校验的连接发出唯一的下载请求。
+    最多同时进行两轮试拉，每轮按提交时的配置使用各自独立的本地 TLS 端点（独立端口）：先 IPv6，
+    握手失败立即改拨 IPv4，候补时间到仍无握手则并行拨 IPv4，每轮最多拨一次 IPv4。
+    首个完成 TLS 握手并通过证书校验的连接发出唯一的下载请求。两轮都在进行时，新试拉立即提示忙碌；
+    试拉结束、超时或无法启动后名额立即释放。
   </p>
 </header>
 
@@ -28,7 +30,7 @@
   </section>
 
   <section class="panel">
-    <h2>本轮参数</h2>
+    <h2>本标签页的试拉参数</h2>
     <form id="round-form">
       <div class="grid">
         <label>候补等待（秒）
@@ -41,52 +43,24 @@
         </label>
       </div>
 
-      <table class="endpoints">
-        <thead>
-          <tr>
-            <th>端点</th><th>监听</th><th>连接成功数</th><th>握手成功</th><th>握手失败</th><th>收到的下载请求</th>
-          </tr>
-        </thead>
-        <tbody>
-        {% for ep in [ipv6, ipv4] %}
-          <tr data-endpoint="{{ ep.name }}">
-            <td><strong>{{ ep.family }}</strong></td>
-            <td class="mono" title="绑定 [{{ ep.bind_host }}]:{{ ep.port }}，拨号 [{{ ep.host }}]:{{ ep.port }}">
-              [{{ ep.host }}]:{{ ep.port }}
-              {% if not ep.listening %}<span class="bad">未监听</span>{% endif %}
-              {% if ep.bind_error %}<span class="bad">（{{ ep.bind_error }}）</span>{% endif %}
-            </td>
-            <td data-field="connections_accepted">{{ ep.connections_accepted }}</td>
-            <td data-field="handshakes_ok">{{ ep.handshakes_ok }}</td>
-            <td data-field="handshakes_failed">{{ ep.handshakes_failed }}</td>
-            <td data-field="requests" class="requests">{{ ep.requests }}</td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-
       <div class="grid profiles">
-        {% for ep in [ipv6, ipv4] %}
-        <fieldset data-endpoint="{{ ep.name }}">
-          <legend>{{ ep.family }} 端点行为</legend>
+        {% for name, label in [("ipv6", "IPv6"), ("ipv4", "IPv4")] %}
+        <fieldset data-endpoint="{{ name }}">
+          <legend>{{ label }} 端点行为（本轮独立端点，提交时生效）</legend>
           <label>握手延迟（秒）
-            <input type="number" name="{{ ep.name }}_handshake_delay" min="0" max="30" step="0.05"
-                   value="{{ ep.profile.handshake_delay }}">
+            <input type="number" name="{{ name }}_handshake_delay" min="0" max="30" step="0.05" value="0">
           </label>
           <label class="check">
-            <input type="checkbox" name="{{ ep.name }}_fail_handshake"
-                   {% if ep.profile.fail_handshake %}checked{% endif %}>
+            <input type="checkbox" name="{{ name }}_fail_handshake">
             握手失败
           </label>
           <label class="check">
-            <input type="checkbox" name="{{ ep.name }}_bad_certificate"
-                   {% if ep.profile.bad_certificate %}checked{% endif %}>
+            <input type="checkbox" name="{{ name }}_bad_certificate">
             使用不受信任证书
           </label>
           <label class="check">
-            <input type="checkbox" name="{{ ep.name }}_refuse_connections"
-                   {% if ep.profile.refuse_connections %}checked{% endif %}>
-            拒绝连接（停止监听）
+            <input type="checkbox" name="{{ name }}_refuse_connections">
+            拒绝连接（停止监听，TCP 阶段被拒）
           </label>
         </fieldset>
         {% endfor %}
@@ -94,45 +68,25 @@
     </form>
 
     <div class="actions">
-      <button type="button" id="run" class="primary">开始本轮</button>
-      <button type="button" id="reset">清零计数</button>
+      <button type="button" id="run" class="primary">开始试拉</button>
+      <button type="button" id="reset">清理已结束轮次</button>
       <span id="status" class="status" role="status"></span>
+      <span id="capacity" class="capacity" role="status"></span>
     </div>
+    <p class="hint">每个标签页独立发起与跟踪自己的试拉轮次；两个标签页可同时各占一个名额。</p>
   </section>
 
   <section class="panel">
-    <h2>拨号与握手结果</h2>
-    <div id="verdict" class="verdict hidden"></div>
-    <div class="grid two">
-      <div class="dial-card" id="dial-ipv6">
-        <h3>IPv6 拨号</h3>
-        <dl class="facts"></dl>
-        <ol class="events"></ol>
-      </div>
-      <div class="dial-card" id="dial-ipv4">
-        <h3>IPv4 拨号</h3>
-        <dl class="facts"></dl>
-        <ol class="events"></ol>
-      </div>
-    </div>
-    <h3>时间线</h3>
-    <ol id="timeline" class="timeline"></ol>
-  </section>
-
-  <section class="panel">
-    <h2>端点实际收到的下载请求</h2>
-    <p class="hint">每轮只有获胜连接发出一次下载请求；落选连接不会到达应用层。</p>
-    <table class="requests-table">
-      <thead><tr><th>端点</th><th>实际收到</th><th>连接明细</th></tr></thead>
-      <tbody id="request-summary"></tbody>
-    </table>
+    <h2>试拉轮次</h2>
+    <div id="rounds" class="rounds"></div>
+    <p class="hint" id="no-rounds">本标签页还没有发起过试拉。</p>
   </section>
 </main>
 
 <script>
 window.REHEARSAL = {
-  initialState: {{ {'ipv6': ipv6, 'ipv4': ipv4} | tojson }},
-  initialResult: {{ result | tojson }}
+  settings: {{ {'backup_delay': settings.backup_delay, 'total_deadline': settings.total_deadline} | tojson }},
+  capacity: {{ capacity | tojson }}
 };
 </script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>

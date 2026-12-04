@@ -115,6 +115,7 @@ class TLSEndpoint:
         ssl_context: ssl.SSLContext,
         untrusted_ssl_context: ssl.SSLContext | None = None,
         profile: EndpointProfile | None = None,
+        thread_prefix: str | None = None,
     ) -> None:
         self.name = name
         self.family = family
@@ -133,26 +134,54 @@ class TLSEndpoint:
         self._connect_error = ""
         self._connections: list[ConnectionRecord] = []
         self._next_seq = 0
+        # Prefix every thread with the owning round id so repeated rounds can
+        # be proven not to accumulate listener/worker threads.
+        self._thread_prefix = thread_prefix or name
+        self._worker_threads: set[threading.Thread] = set()
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         with self._lock:
             if self._accept_thread is None:
                 self._accept_thread = threading.Thread(
-                    target=self._accept_loop, name=f"{self.name}-accept", daemon=True
+                    target=self._accept_loop,
+                    name=f"{self._thread_prefix}-accept",
+                    daemon=True,
                 )
                 self._accept_thread.start()
             self._apply_listener_locked()
 
     def stop(self) -> None:
+        """Tear the endpoint down and wait for every thread it owns to exit.
+
+        Repeated rounds create fresh endpoints; joining here guarantees that
+        listener and connection threads never accumulate across rounds.
+        """
         self._stop.set()
         with self._lock:
             self._close_listener_locked()
             self._listener_cv.notify_all()
             connections = list(self._connections)
+            workers = set(self._worker_threads)
+            accept_thread = self._accept_thread
         for record in connections:
             if record.sock is not None:
                 _shut_down(record.sock)
+        for thread in workers:
+            if thread.is_alive():
+                thread.join(2.0)
+        if accept_thread is not None and accept_thread.is_alive():
+            accept_thread.join(2.0)
+
+    def live_thread_count(self) -> int:
+        """How many threads this endpoint still owns (for diagnostics/tests)."""
+        with self._lock:
+            threads = set(self._worker_threads)
+            accept = self._accept_thread
+        count = sum(1 for thread in threads if thread.is_alive())
+        if accept is not None and accept.is_alive():
+            count += 1
+        return count
 
     def apply_profile(self, profile: EndpointProfile) -> None:
         with self._lock:
@@ -193,7 +222,11 @@ class TLSEndpoint:
                     "family": self.family_name,
                     "bind_host": self.bind_host,
                     "host": self.connect_host,
-                    "port": self.port,
+                    # A refusing endpoint never binds, so its bound port stays
+                    # at the requested value (0 for ephemeral); show that
+                    # instead of a confusing literal 0 on the page.
+                    "port": self.port if self._listener is not None else self.requested_port,
+                    "bound_port": self.port,
                     "listening": self._listener is not None,
                     "bind_error": self._connect_error,
                     "profile": self.profile.describe(),
@@ -268,12 +301,17 @@ class TLSEndpoint:
                 self._connections.append(record)
                 del self._connections[:-50]
                 profile = self.profile
+                self._worker_threads = {
+                    thread for thread in self._worker_threads if thread.is_alive()
+                }
             thread = threading.Thread(
                 target=self._handle_connection,
                 args=(client, record, profile),
-                name=f"{self.name}-conn-{record.seq}",
+                name=f"{self._thread_prefix}-conn-{record.seq}",
                 daemon=True,
             )
+            with self._lock:
+                self._worker_threads.add(thread)
             thread.start()
 
     # -- connection --------------------------------------------------------
